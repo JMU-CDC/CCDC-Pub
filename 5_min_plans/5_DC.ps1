@@ -1,23 +1,15 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param(
-    [ValidateSet('Guided', 'Audit', 'Apply')][string]$Mode = 'Guided',
-    [string[]]$DomainClientAddress = @('Any'),
-    [ValidateRange(1, 65535)][int[]]$ScoredTcpPort = @(53,5985,5986),
-    [ValidateRange(1, 65535)][int[]]$ScoredUdpPort = @(53),
-    [ValidateRange(0, 999)][Nullable[int]]$LockoutThreshold = $null,
-    [switch]$ExportQuotientPasswords,
-    [switch]$Defender,
-    [string[]]$ResetUser = @(),
-    [string[]]$DisableUser = @(),
-    [string]$RecoveryAdminName,
-    [string]$SystemStateBackupTarget,
-    [string]$ReportRoot = "$env:ProgramData\CCDC\ServerAD"
+    [switch]$WhatIf,
+    [switch]$Defender
 )
 
 $ErrorActionPreference = 'Stop'
-$script:RunContext = $PSCmdlet
+if ($args.Count) { throw 'Usage: .\DC.ps1 [-WhatIf] [-Defender]' }
+$script:Preview = $WhatIf.IsPresent -or $WhatIfPreference
+$scoredTcpPorts = @(53,5985,5986)
+$scoredUdpPorts = @(53)
 $script:Results = New-Object 'System.Collections.Generic.List[object]'
 $script:CanWriteReport = $false
 $script:CreatedRecovery = $null
@@ -106,8 +98,8 @@ function Invoke-Step {
     $status = 'Skipped'
     $errorText = ''
     try {
-        if (!$script:RunContext.ShouldProcess($StepName, 'Run guided plan action')) {
-            $status = if ($WhatIfPreference) { 'Preview' } else { 'Skipped' }
+        if ($script:Preview) {
+            $status = 'Preview'
         } elseif (Read-StepChoice $StepName) {
             & $Action | Out-Host
             $status = $CompletionStatus
@@ -148,6 +140,34 @@ function Set-SmbRegistrySetting {
         }
     } catch { throw "SMB registry update failed for '${path}\${SettingName}': $($_.Exception.Message)" }
     Write-Host "Saved and verified ${path}\${SettingName} = $Value. Restart required before treating this as active protection; no service or computer restart was performed."
+}
+
+function Disable-ReviewedDcService {
+    param([ValidateSet('Spooler','RemoteRegistry')][string]$Name)
+    $services = @(Get-Service | Where-Object Name -eq $Name)
+    if (!$services.Count) { throw [System.OperationCanceledException]::new("$Name is not installed.") }
+    $service = $services[0]
+    if ($service.Status -notin 'Running','Stopped') { throw "$Name is $($service.Status); review its current state." }
+    $wasRunning = $service.Status -eq 'Running'
+    $startupType = $service.StartType
+    if ($service.Status -ne 'Stopped') { Stop-Service -Name $Name }
+    if ((Get-Service -Name $Name).Status -ne 'Stopped') { throw "$Name did not stop." }
+    if ($startupType -ne 'Disabled') {
+        try {
+            Set-Service -Name $Name -StartupType Disabled
+        } catch {
+            try {
+                if ($wasRunning -and (Get-Service -Name $Name).StartType -eq $startupType) { Start-Service -Name $Name }
+            } catch {
+                Write-Warning "Could not restore the running state of ${Name}: $($_.Exception.Message)"
+            }
+            throw
+        }
+    }
+    $current = Get-Service -Name $Name
+    if ($current.Status -ne 'Stopped' -or $current.StartType -ne 'Disabled') {
+        throw "$Name did not verify as stopped and disabled."
+    }
 }
 
 function Invoke-Native {
@@ -271,13 +291,13 @@ function Get-ReviewOperatorSid {
 function Get-ReviewUser {
     param([ValidateSet('AD','Local')][string]$Scope,[string]$Identity)
     if ($Scope -eq 'AD') {
-        $u=Get-ADUser -Identity $Identity -Properties Enabled,LockedOut,MemberOf,PrimaryGroupID,ServicePrincipalName -Server $adServer -ErrorAction Stop
-        return [pscustomobject]@{Name=$u.SamAccountName;Sid=$u.SID.Value;Enabled=$u.Enabled;LockedOut=$u.LockedOut;MemberOf=@($u.MemberOf | Where-Object {$_});PrimaryGroupID=$u.PrimaryGroupID;SPNs=@($u.ServicePrincipalName | Where-Object {$_});Original=$u}
+        $u=Get-ADUser -Identity $Identity -Properties Enabled,LockedOut,MemberOf,PrimaryGroupID,ServicePrincipalName,AllowReversiblePasswordEncryption -Server $adServer -ErrorAction Stop
+        return [pscustomobject]@{Name=$u.SamAccountName;Sid=$u.SID.Value;Enabled=$u.Enabled;LockedOut=$u.LockedOut;MemberOf=@($u.MemberOf | Where-Object {$_});PrimaryGroupID=$u.PrimaryGroupID;SPNs=@($u.ServicePrincipalName | Where-Object {$_});AllowReversible=$u.AllowReversiblePasswordEncryption;Original=$u}
     }
     $u=Get-LocalUser -SID $Identity -ErrorAction Stop
     $state=Get-CimInstance Win32_UserAccount -Filter "SID='$($u.SID.Value)'" -ErrorAction Stop
     if ($null -eq $state) {throw 'Local account lockout state could not be read.'}
-    return [pscustomobject]@{Name=$u.Name;Sid=$u.SID.Value;Enabled=$u.Enabled;LockedOut=$state.Lockout;MemberOf=@();PrimaryGroupID=$null;SPNs=@();Original=$u}
+    return [pscustomobject]@{Name=$u.Name;Sid=$u.SID.Value;Enabled=$u.Enabled;LockedOut=$state.Lockout;MemberOf=@();PrimaryGroupID=$null;SPNs=@();AllowReversible=$false;Original=$u}
 }
 
 function Get-ReviewGroups {
@@ -307,7 +327,7 @@ function Unlock-ReviewLocalUser {
 
 function Invoke-ReviewAccountChange {
     param([ValidateSet('AD','Local')][string]$Scope,[string]$Identity,
-        [ValidateSet('Password','AddGroup','RemoveGroup','Disable','Enable','Unlock')][string]$Operation,
+        [ValidateSet('Password','AddGroup','RemoveGroup','Disable','Enable','Unlock','DisableReversible')][string]$Operation,
         [string]$GroupIdentity)
     $user=Get-ReviewUser $Scope $Identity
     Invoke-Step "$Operation for $Scope user $($user.Name) [$($user.Sid)] (review service/scoring dependencies)" {
@@ -325,11 +345,16 @@ function Invoke-ReviewAccountChange {
         switch ($Operation) {
             Password {
                 if ($user.SPNs.Count) {Write-Warning 'This account has SPNs; update dependent services after rotation.'}
+                if ($user.AllowReversible) {
+                    Write-Warning "User $($user.Name) has reversible encryption ENABLED! Disabling reversible encryption before password reset."
+                    if ($Scope -eq 'AD') {
+                        Set-ADUser -Identity $user.Original -AllowReversiblePasswordEncryption $false -Server $adServer -ErrorAction Stop
+                    }
+                }
                 $secret=Read-NewPassword $user.Name
                 try {
                     if ($Scope -eq 'AD') {
                         Set-ADAccountPassword -Identity $user.Original -Reset -NewPassword $secret -Server $adServer -ErrorAction Stop
-                        Export-QuotientPassword -Account $user.Name -Secret $secret
                     } else {Set-LocalUser -SID $user.Sid -Password $secret -ErrorAction Stop}
                 } finally {$secret.Dispose()}
             }
@@ -374,6 +399,14 @@ function Invoke-ReviewAccountChange {
                 else {Unlock-ReviewLocalUser $user.Name}
                 if ((Get-ReviewUser $Scope $Identity).LockedOut) {throw 'Account still reports locked out.'}
             }
+            DisableReversible {
+                if ($Scope -eq 'AD') {
+                    Set-ADUser -Identity $user.Original -AllowReversiblePasswordEncryption $false -Server $adServer -ErrorAction Stop
+                    Write-Host "Reversible encryption disabled for $($user.Name)." -ForegroundColor Green
+                } else {
+                    Write-Host 'Local SAM accounts do not support AD reversible encryption property.' -ForegroundColor Yellow
+                }
+            }
         }
     } | Out-Null
 }
@@ -383,54 +416,36 @@ function Invoke-AccountReview {
     Write-Host 'Review each account. Enter or 7 advances unchanged; 0 ends review. Changes can interrupt unknown scoring accounts. Disable blocks sign-in; lockout is policy-driven, not deliberately induced.' -ForegroundColor Yellow
     if ($Scope -eq 'AD') {
         Write-Host 'DCs do not have ordinary local SAM users. DSRM is separate. Review member-server/workstation local users on those machines.'
+        $revUsers = @(Get-ADUser -Filter 'AllowReversiblePasswordEncryption -eq $true' -Properties AllowReversiblePasswordEncryption -Server $adServer -ErrorAction SilentlyContinue)
+        if ($revUsers.Count -gt 0) {
+            Write-Host "`n[!] CRITICAL ALERT: $($revUsers.Count) user(s) have REVERSIBLE ENCRYPTION ENABLED:" -ForegroundColor Red
+            $revUsers | Select-Object SamAccountName, Enabled, DistinguishedName | Format-Table -AutoSize | Out-Host
+            Write-Warning "Accounts with reversible encryption store plaintext passwords. Passwords must be changed after disabling reversible encryption!"
+        } else {
+            Write-Host "`n[+] Reversible Encryption Check: No accounts found with reversible encryption enabled." -ForegroundColor Green
+        }
         $identities=@(Get-ADUser -Filter * -Server $adServer -ErrorAction Stop | Sort-Object SamAccountName | ForEach-Object {$_.SID.Value})
-        $resetSids=@($ResetUser | ForEach-Object {(Get-ReviewUser AD $_).Sid})
-        $disableSids=@($DisableUser | ForEach-Object {(Get-ReviewUser AD $_).Sid})
-    } else {$identities=@(Get-LocalUser -ErrorAction Stop | Sort-Object Name | ForEach-Object {$_.SID.Value});$resetSids=@();$disableSids=@()}
+    } else {$identities=@(Get-LocalUser -ErrorAction Stop | Sort-Object Name | ForEach-Object {$_.SID.Value})}
     foreach ($id in $identities) {
         $user=Get-ReviewUser $Scope $id
         if ($user.Sid -match '-(501|502|503|504)$' -or $user.Name -like 'krbtgt*') {Write-Host "Skipping reserved account: $($user.Name)";continue}
-        if ($id -in $resetSids) {Invoke-ReviewAccountChange $Scope $id Password}
-        if ($id -in $disableSids) {Invoke-ReviewAccountChange $Scope $id Disable}
         while ($true) {
             $user=Get-ReviewUser $Scope $id
             $groups=@(Get-ReviewGroups $Scope $user)
-            Write-Host "`n$Scope user: $($user.Name) | SID: $id | Enabled: $($user.Enabled) | Locked: $($user.LockedOut)" -ForegroundColor Cyan
+            $revFlag = if ($user.AllowReversible) { " | REVERSIBLE ENCRYPTION: ON [!]" } else { "" }
+            Write-Host "`n$Scope user: $($user.Name) | SID: $id | Enabled: $($user.Enabled) | Locked: $($user.LockedOut)$revFlag" -ForegroundColor $(if ($user.AllowReversible) { 'Red' } else { 'Cyan' })
             $groups | Select-Object Name,Sid,Primary | Format-Table -AutoSize | Out-Host
             Write-Host 'Direct group memberships and primary group only; nested/inherited rights require further review.'
-            Write-Host '1) Password  2) Add group  3) Remove group  4) Disable sign-in  5) Enable  6) Unlock  7/Enter) Next user  0) Finish review'
+            Write-Host '1) Password  2) Add group  3) Remove group  4) Disable sign-in  5) Enable  6) Unlock  8) Disable Reversible  7/Enter) Next user  0) Finish review'
             $choice=Read-Host 'Choose an action'
             if ($null -eq $choice) {throw 'Interactive input unavailable.'}
             if ($choice -eq '0') {return}
             if ($choice -eq '' -or $choice -eq '7') {break}
-            $operations=@{'1'='Password';'2'='AddGroup';'3'='RemoveGroup';'4'='Disable';'5'='Enable';'6'='Unlock'}
+            $operations=@{'1'='Password';'2'='AddGroup';'3'='RemoveGroup';'4'='Disable';'5'='Enable';'6'='Unlock';'8'='DisableReversible'}
             if ($operations.ContainsKey($choice)) {Invoke-ReviewAccountChange $Scope $id $operations[$choice]}
             else {Write-Host 'Choose a listed action.'}
         }
     }
-}
-
-function Export-QuotientPassword {
-    param([string]$Account, [securestring]$Secret)
-    if (!$ExportQuotientPasswords) { return }
-    Invoke-Step "Export changed password for $Account to a PLAINTEXT Quotient PCR CSV in the protected report directory" {
-        if (!$script:CanWriteReport) { throw 'Password was changed, but CSV export requires the protected report directory. Submit the password to Quotient manually.' }
-        $pointer = [IntPtr]::Zero
-        $plaintext = $null
-        $csv = $null
-        try {
-            $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secret)
-            $plaintext = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
-            $csv = '"{0}","{1}"' -f $Account.Replace('"','""'), $plaintext.Replace('"','""')
-            $path = Join-Path $report 'Quotient-PCR-Export.csv'
-            [IO.File]::AppendAllText($path, $csv + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
-        } finally {
-            if ($pointer -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
-            $plaintext = $null
-            $csv = $null
-        }
-        Write-Host 'Plaintext CSV row saved. Submit through Quotient, verify scoring, and remove the file when no longer needed. Nothing was uploaded automatically.'
-    } | Out-Null
 }
 
 function Get-KrbtgtMinimumWait {
@@ -510,7 +525,7 @@ function Invoke-KrbtgtRotation {
         throw 'KRBTGT rotation requires protected report storage. Accept the report-directory step and resolve any storage errors before retrying.'
     }
     if (!$script:SystemStateBackupVerified) {
-        Write-Warning 'No successful system-state backup was recorded in this run. Recovery readiness is unverified; -SystemStateBackupTarget remains available for a backup. This does not block the requested single reset.'
+        Write-Warning 'No successful system-state backup was recorded in this run. Recovery readiness is unverified. The service backup step can save system state to a dedicated destination.'
     }
     $localDc = Get-ADDomainController -Identity $env:COMPUTERNAME -Server $adServer -ErrorAction Stop
     if ($localDc.IsReadOnly -or $localDc.HostName -ine $domain.PDCEmulator) {
@@ -755,7 +770,8 @@ function Ensure-DefenderFeatureInstalled {
     [pscustomobject]@{Outcome='Installed';RestartNeeded=$false;ProtectionVerified=$false}
 }
 
-function Enable-LsassAsrRule {
+function Set-DcAsrRule {
+    param([guid]$Rule, [ValidateSet('Audit','Block')][string]$RuleMode)
     foreach ($command in 'Get-MpComputerStatus','Get-MpPreference','Add-MpPreference') {
         if (!(Get-Command $command -ErrorAction SilentlyContinue)) { throw "Required Defender command is unavailable: $command" }
     }
@@ -763,7 +779,9 @@ function Enable-LsassAsrRule {
     if ($status.AMRunningMode -match 'Passive|EDR Block' -or !$status.AntivirusEnabled -or !$status.RealTimeProtectionEnabled) {
         throw 'ASR requires active Defender Antivirus and real-time protection. Verify the primary antivirus configuration.'
     }
-    $ruleId = '9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2'
+    $ruleId = $Rule.ToString()
+    $action = if ($RuleMode -eq 'Block') { 'Enabled' } else { 'AuditMode' }
+    $expected = if ($RuleMode -eq 'Block') { 1 } else { 2 }
     $before = Get-MpPreference -ErrorAction Stop
     $existing = @{}
     $ids = @($before.AttackSurfaceReductionRules_Ids)
@@ -772,7 +790,11 @@ function Enable-LsassAsrRule {
     for ($i = 0; $i -lt $ids.Count; $i++) {
         if ($ids[$i]) { $existing[[string]$ids[$i]] = [int]$actions[$i] }
     }
-    Add-MpPreference -AttackSurfaceReductionRules_Ids $ruleId -AttackSurfaceReductionRules_Actions Enabled -ErrorAction Stop
+    if ($existing[$ruleId] -eq $expected -or ($RuleMode -eq 'Audit' -and $existing[$ruleId] -in 1,6)) {
+        Write-Host "ASR rule $ruleId already satisfies the requested mode; existing enforcement retained."
+        return
+    }
+    Add-MpPreference -AttackSurfaceReductionRules_Ids $ruleId -AttackSurfaceReductionRules_Actions $action -ErrorAction Stop
     $after = Get-MpPreference -ErrorAction Stop
     $actual = @{}
     $ids = @($after.AttackSurfaceReductionRules_Ids)
@@ -781,13 +803,90 @@ function Enable-LsassAsrRule {
     for ($i = 0; $i -lt $ids.Count; $i++) {
         if ($ids[$i]) { $actual[[string]$ids[$i]] = [int]$actions[$i] }
     }
-    if (!$actual.ContainsKey($ruleId) -or $actual[$ruleId] -ne 1) { throw 'LSASS ASR rule did not read back in Block mode. Review effective policy.' }
+    if (!$actual.ContainsKey($ruleId) -or $actual[$ruleId] -ne $expected) {
+        throw "ASR rule $ruleId did not read back in $RuleMode mode. Review effective policy."
+    }
     foreach ($id in $existing.Keys) {
         if ($id -ne $ruleId -and (!$actual.ContainsKey($id) -or $actual[$id] -ne $existing[$id])) {
             throw "Existing ASR rule changed unexpectedly: $id. Review effective policy."
         }
     }
-    Write-Host 'LSASS ASR Block setting verified; test compatibility and review Defender events. This is not a guarantee that credential dumping is impossible.'
+    Write-Host "ASR rule $ruleId verified in $RuleMode mode. Review Defender Operational events and test scoring."
+}
+
+function Get-KerberosConfiguration {
+    $filter = @(
+        '(&(userAccountControl=*)(|'
+        '(&(objectCategory=person)(objectClass=user)(servicePrincipalName=*))'
+        '(userAccountControl:1.2.840.113556.1.4.803:=4194304)'
+        '(userAccountControl:1.2.840.113556.1.4.803:=524288)'
+        '(userAccountControl:1.2.840.113556.1.4.803:=16777216)'
+        '(msDS-AllowedToDelegateTo=*)(msDS-AllowedToActOnBehalfOfOtherIdentity=*)))'
+    ) -join ''
+    $properties = 'sAMAccountName','userAccountControl','servicePrincipalName','pwdLastSet',
+        'msDS-AllowedToDelegateTo','msDS-AllowedToActOnBehalfOfOtherIdentity'
+    Get-ADObject -LDAPFilter $filter -SearchBase $domain.DistinguishedName -Server $adServer -Properties $properties |
+        ForEach-Object {
+            $flags = [int]$_.userAccountControl
+            [pscustomobject]@{
+                SamAccountName          = $_.sAMAccountName
+                DistinguishedName       = $_.DistinguishedName
+                ObjectClass             = $_.ObjectClass
+                Enabled                 = -not ($flags -band 2)
+                DomainController        = [bool]($flags -band 0x04002000)
+                PreAuthDisabled         = [bool]($flags -band 0x00400000)
+                UnconstrainedDelegation = [bool]($flags -band 0x00080000)
+                ProtocolTransition      = [bool]($flags -band 0x01000000)
+                ConstrainedTargets      = $_.'msDS-AllowedToDelegateTo'
+                ResourceBasedDelegation = [bool]$_.'msDS-AllowedToActOnBehalfOfOtherIdentity'
+                ServicePrincipalNames   = $_.servicePrincipalName
+                PasswordLastSetUtc      = if ([long]$_.pwdLastSet -gt 0) { [datetime]::FromFileTimeUtc([long]$_.pwdLastSet) }
+            }
+        }
+}
+
+function Set-ReviewedKerberosFlag {
+    param([string]$SamAccountName, [ValidateSet('PreAuth','Delegation')][string]$Setting)
+    if ([string]::IsNullOrWhiteSpace($SamAccountName)) { throw 'Enter an exact sAMAccountName.' }
+    $accounts = @(Get-ADObject -Filter { sAMAccountName -eq $SamAccountName } -SearchBase $domain.DistinguishedName `
+        -Server $adServer -Properties sAMAccountName,userAccountControl)
+    if ($accounts.Count -ne 1 -or $accounts[0].sAMAccountName -ine $SamAccountName) {
+        throw "Expected one exact sAMAccountName in the local domain: $SamAccountName."
+    }
+    $account = $accounts[0]
+    if ($null -eq $account.userAccountControl -or !$account.ObjectGuid) {
+        throw 'The account identifier or current Kerberos settings could not be read.'
+    }
+    $flags = [int]$account.userAccountControl
+    if ($account.ObjectClass -notin 'user','computer','msDS-ManagedServiceAccount','msDS-GroupManagedServiceAccount' -or
+        ($flags -band 0x04002800) -or $account.sAMAccountName -like 'krbtgt*') {
+        throw 'DC, trust, KRBTGT, and unsupported account objects are excluded.'
+    }
+    $mask = if ($Setting -eq 'PreAuth') { 0x00400000 } else { 0x00080000 }
+    if (!($flags -band $mask)) {
+        Write-Host "$($account.sAMAccountName) already has the requested Kerberos setting."
+        return
+    }
+    if (!$script:CanWriteReport) { throw 'A protected report directory is required to save the original account setting.' }
+    $backup = Join-Path $report ("kerberos-$Setting-{0}.xml" -f [guid]::NewGuid().ToString('N'))
+    [pscustomobject]@{
+        DomainController = $adServer; SamAccountName = $account.sAMAccountName; ObjectGuid = $account.ObjectGuid
+        DistinguishedName = $account.DistinguishedName; Setting = $Setting; UserAccountControl = $flags
+    } | Export-Clixml -LiteralPath $backup
+    $saved = Import-Clixml -LiteralPath $backup
+    if ($saved.ObjectGuid -ne $account.ObjectGuid -or $saved.Setting -ne $Setting -or $saved.UserAccountControl -ne $flags) {
+        throw 'Kerberos setting backup verification failed.'
+    }
+    Write-Host "Previous setting saved to $backup"
+    $parameters = @{ Identity = $account.ObjectGuid; Server = $adServer }
+    if ($Setting -eq 'PreAuth') { $parameters.DoesNotRequirePreAuth = $false }
+    else { $parameters.TrustedForDelegation = $false }
+    Set-ADAccountControl @parameters
+    $current = Get-ADObject -Identity $account.ObjectGuid -Server $adServer -Properties userAccountControl
+    if ($null -eq $current.userAccountControl -or ([int]$current.userAccountControl -band $mask)) {
+        throw "Kerberos setting did not verify on $adServer. Review the current account and $backup."
+    }
+    Write-Host 'Verified on this DC. Test fresh service and scoring transactions and allow for AD replication.'
 }
 
 function Set-RegistryDword {
@@ -813,29 +912,21 @@ function Set-RegistryDword {
     } | Out-Null
 }
 
-function Set-RegistryDwordDirect {
-    param([string]$Description, [string]$Path, [string]$Name, [int]$Value,
-        [ValidateSet('Completed','PendingRestart')][string]$CompletionStatus='Completed')
-    $stepName = "$Description ($Name = $Value)"
-    $operation = 'check key'
-    try {
-        if (!(Test-Path -LiteralPath $Path -ErrorAction Stop)) {
-            $operation = 'create key'
-            New-Item -Path $Path -Force -ErrorAction Stop | Out-Null
-        }
-        $operation = 'write DWORD value'
-        New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-        $operation = 'verify DWORD value'
-        if ((Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name -ne $Value) {
-            throw 'Registry readback did not match.'
-        }
-        $script:Results.Add([pscustomobject]@{ Step=$stepName; Status=$CompletionStatus; Error='' })
-        Write-Host "[$CompletionStatus] $stepName"
-    } catch {
-        $errorMsg = "Registry operation '$operation' failed for '${Path}\${Name}': $($_.Exception.Message)"
-        $script:Results.Add([pscustomobject]@{ Step=$stepName; Status='Failed'; Error=$errorMsg })
-        Write-Warning "$stepName FAILED: $errorMsg"
+function Enable-DcSecurityAuditing {
+    # Use subcategory GUIDs so this also works on non-English images.
+    $subcategories = [ordered]@{
+        'Logon' = '9215'; 'Special Logon' = '921B'; 'Process Creation' = '922B'; 'Audit Policy Change' = '922F'
+        'User Account Management' = '9235'; 'Computer Account Management' = '9236'
+        'Security Group Management' = '9237'; 'Directory Service Access' = '923B'; 'Directory Service Changes' = '923C'
+        'Credential Validation' = '923F'; 'Kerberos Service Ticket Operations' = '9240'; 'Kerberos Authentication Service' = '9242'
     }
+    foreach ($subcategory in $subcategories.Keys) {
+        $code = $subcategories[$subcategory]
+        $arguments = @('/set',"/subcategory:{0CCE${code}-69AE-11D9-BED3-505054503030}",'/success:enable')
+        if ($code -in '9215','923F','9240','9242') { $arguments += '/failure:enable' }
+        try { Invoke-Native auditpol.exe $arguments } catch { throw "$subcategory auditing failed: $($_.Exception.Message)" }
+    }
+    Write-Host 'Directory access and directory changes require matching object auditing entries (SACLs). Check effective policy and log volume.'
 }
 
 function Start-FirewallServices {
@@ -925,6 +1016,12 @@ function Set-AllowRule {
 
 function Set-NativeFirewallBlockRule {
     param([string]$RuleName, [ValidateSet('TCP','UDP')][string]$Protocol, [string[]]$Port)
+    $scoredPorts = if ($Protocol -eq 'TCP') { $scoredTcpPorts } else { $scoredUdpPorts }
+    foreach ($portNumber in $Port) {
+        if ($scoredPorts -contains [int]$portNumber) {
+            throw [System.OperationCanceledException]::new("Port ${Protocol}/$portNumber is configured for scoring.")
+        }
+    }
     $operation = 'read existing native firewall policy'
     try {
         $policy = Get-NativeFirewallPolicy
@@ -960,7 +1057,7 @@ function Set-NativeFirewallBlockRule {
 function Set-BlockRule {
     param([string]$Name, [string]$Protocol, [string[]]$Port)
     $ruleName = "CCDC-AD-Block-$Name"
-    return (Invoke-Step "Block $Protocol ports $($Port -join ',') (not scored) [$ruleName]" {
+    return (Invoke-Step "Block $Protocol ports $($Port -join ',') (verify event dependencies) [$ruleName]" {
         Set-NativeFirewallBlockRule -RuleName $ruleName -Protocol $Protocol -Port $Port
     })
 }
@@ -1008,7 +1105,8 @@ function Export-Evidence {
         }
         $count = if ($null -eq $data) { 0 } elseif ($data -is [System.Collections.ICollection]) { $data.Count } else { @($data).Count }
         $script:Results.Add([pscustomobject]@{ Step=$stepName; Status='Completed'; Error='' })
-        Write-Host "[Completed] $stepName ($count item(s) saved)" -ForegroundColor Green
+        $result = if ($script:CanWriteReport) { 'saved' } else { 'read; no report written' }
+        Write-Host "[Completed] $stepName ($count item(s) $result)" -ForegroundColor Green
     } catch {
         $script:Results.Add([pscustomobject]@{ Step=$stepName; Status='Failed'; Error=$_.Exception.Message })
         Write-Warning "$stepName FAILED: $($_.Exception.Message)"
@@ -1174,11 +1272,11 @@ function Invoke-BaselineBackup {
     param([string]$Name,[string]$Kind,[scriptblock]$Action)
     $state = 'Skipped'; $detail = ''
     if ($DiscoveryOnly -or !$script:BaselineCanWrite) { $state='NotAttempted'; $detail='Discovery only or no report directory; no backup attempted.' }
-    elseif ($script:BaselineContext.ShouldProcess($Name,'Create service backup')) {
+    else {
         Write-Host "`nBACKUP: $Name [$Kind]" -ForegroundColor Cyan
         try { & $Action | Out-Host; $state='Completed' }
         catch { $state='Failed'; $detail=$_.Exception.Message; Write-Warning "$Name failed: $detail" }
-    } else { $state='Preview' }
+    }
     $script:BaselineResults.Add([pscustomobject]@{Name=$Name;Kind=$Kind;Status=$state;Detail=$detail})
 }
 
@@ -1282,13 +1380,18 @@ function Invoke-ServiceBaselineBackups {
             $null = New-Item -ItemType Directory -Path $directory
             Backup-GPO -All -Path $directory -Server $env:COMPUTERNAME -ErrorAction Stop | Export-Clixml -LiteralPath (Join-Path $OutputDirectory 'AD-GPO-backups.xml') -Depth 8
         }
-        if ($SystemStateBackupTarget) {
-            Invoke-BaselineBackup "AD system state to $SystemStateBackupTarget (potentially lengthy; requires Windows Server Backup)" 'System-state backup' {
-                Backup-BaselineSystemState $SystemStateBackupTarget
+        $backupTarget = ''
+        if (!$DiscoveryOnly -and $script:BaselineCanWrite) {
+            $backupTarget = Read-Host 'Optional system-state backup destination (dedicated volume such as E: or UNC share; Enter skips)'
+            if ($null -eq $backupTarget) { throw 'Interactive input is unavailable; run from a console.' }
+        }
+        if (![string]::IsNullOrWhiteSpace($backupTarget)) {
+            Invoke-BaselineBackup "AD system state to $backupTarget (potentially lengthy; requires Windows Server Backup)" 'System-state backup' {
+                Backup-BaselineSystemState $backupTarget.Trim()
                 $script:SystemStateBackupVerified = $true
             }
         } else {
-            $script:BaselineResults.Add([pscustomobject]@{Name='AD system state';Kind='System-state backup';Status='ManualRequired';Detail='No destination supplied. Rerun with -SystemStateBackupTarget E: or a dedicated UNC share. GPO/configuration exports do not back up AD DS.'})
+            $script:BaselineResults.Add([pscustomobject]@{Name='AD system state';Kind='System-state backup';Status='ManualRequired';Detail='Supply a dedicated destination during the backup step. GPO/configuration exports do not back up AD DS.'})
         }
     }
     foreach ($service in @($Inventory.Services | Where-Object { $_.Name -like 'MSSQL*' -or $_.Name -in @('CertSvc','sshd') -or $_.Name -match 'FileZilla|hMail|Apache' })) {
@@ -1302,14 +1405,12 @@ function Invoke-InitialServiceBackups {
         [Parameter(Mandatory)]$Inventory,
         [string]$OutputDirectory,
         [switch]$DiscoveryOnly,
-        [switch]$NoReport,
-        [string]$SystemStateBackupTarget
+        [switch]$NoReport
     )
     $inventory=$Inventory
-    $script:BaselineContext=$script:RunContext
     $script:BaselineResults=New-Object 'System.Collections.Generic.List[object]'
     $script:BaselineCanWrite=$false
-    if (!$NoReport -and $script:BaselineContext.ShouldProcess($OutputDirectory,'Create protected discovery/backup report')) {
+    if (!$NoReport) {
         Initialize-BaselineDirectory
         $script:BaselineCanWrite=$true
         $inventory | Export-Clixml -LiteralPath (Join-Path $OutputDirectory 'inventory.xml') -Depth 12
@@ -1361,7 +1462,7 @@ function Assert-LocalDomainController {
 
 function Invoke-DefenderOnlyPlan {
     Write-Host 'Defender-only mode: install if missing, enable real-time protection and update signatures; exits without running the AD walkthrough.' -ForegroundColor Cyan
-    if ($Mode -eq 'Audit') {
+    if ($auditOnly) {
         Invoke-Step 'Check Defender installation (read-only)' { Get-DefenderInstallationStatus } | Out-Null
         Invoke-Step 'Review Microsoft Defender status (read-only)' { Get-DefenderRuntimeStatus } | Out-Null
     } else {
@@ -1381,7 +1482,7 @@ function Invoke-DefenderOnlyPlan {
             'Update Microsoft Defender signatures (uses native MpCmdRun if the PowerShell update fails)' = { Update-DefenderSignatures }
         }
         foreach ($stepName in $actions.Keys) {
-            if (($installationCompleted -and $installationState.Ready) -or $WhatIfPreference) {
+            if (($installationCompleted -and $installationState.Ready) -or $script:Preview) {
                 Invoke-Step $stepName $actions[$stepName] | Out-Null
             } else {
                 $reason = 'Installation check was skipped, failed, or requires a restart. Rerun -Defender after resolving it.'
@@ -1400,6 +1501,16 @@ function Invoke-DefenderOnlyPlan {
     return 0
 }
 
+$auditOnly = $false
+if (!$script:Preview) {
+    do {
+        $choice = Read-Host 'Press Enter for the walkthrough or type audit for evidence only'
+        if ($null -eq $choice) { throw 'Interactive input is unavailable; use -WhatIf to preview.' }
+        $choice = $choice.Trim()
+    } until ($choice -in '', 'audit')
+    $auditOnly = $choice -eq 'audit'
+}
+
 if ($Defender) {
     $defenderExitCode = Invoke-DefenderOnlyPlan
     exit $defenderExitCode
@@ -1410,7 +1521,7 @@ Assert-LocalDomainController
 $adServer = $env:COMPUTERNAME
 $domain = Get-ADDomain -Server $adServer
 $administrator = Get-ADUser -Identity "$($domain.DomainSID.Value)-500" -Server $adServer
-$report = Join-Path $ReportRoot (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+$report = Join-Path "$env:ProgramData\CCDC\ServerAD" (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
 Write-Host "Domain: $($domain.DNSRoot) | Main administrator: $($administrator.SamAccountName)" -ForegroundColor Green
 
 Write-Host "`n0. Discover services, then back up before hardening" -ForegroundColor Cyan
@@ -1428,37 +1539,37 @@ try {
     $script:Results.Add([pscustomobject]@{ Step='Discover installed services/listeners/sites'; Status='Failed'; Error=$_.Exception.Message })
     Write-Warning "Discovery failed: $($_.Exception.Message)"
 }
-try {
-    Install-TimestampPrompt
-    $script:Results.Add([pscustomobject]@{ Step='Persist timestamped PowerShell and child CMD prompts for the current user across PowerShell restarts'; Status='Completed'; Error='' })
-} catch {
-    $script:Results.Add([pscustomobject]@{ Step='Persist timestamped PowerShell and child CMD prompts for the current user across PowerShell restarts'; Status='Failed'; Error=$_.Exception.Message })
-    Write-Warning "Failed to install timestamp prompt: $($_.Exception.Message)"
+if (!$auditOnly) {
+    Invoke-Step 'Persist timestamped PowerShell and child CMD prompts for the current user' {
+        Install-TimestampPrompt
+    } | Out-Null
 }
 
-try {
-    New-Item -ItemType Directory -Path $report -Force | Out-Null
-    $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
-        $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
-        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-        $acl.AddAccessRule($rule)
+if (!$script:Preview) {
+    try {
+        New-Item -ItemType Directory -Path $report -Force | Out-Null
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+            $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                $identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+        }
+        Set-Acl -LiteralPath $report -AclObject $acl
+        $script:CanWriteReport = $true
+        $script:Results.Add([pscustomobject]@{ Step="Create protected report directory: $report"; Status='Completed'; Error='' })
+        Write-Host "[Completed] Create protected report directory: $report"
+    } catch {
+        $script:CanWriteReport = $false
+        $script:Results.Add([pscustomobject]@{ Step="Create protected report directory: $report"; Status='Failed'; Error=$_.Exception.Message })
+        Write-Warning "Create protected report directory FAILED: $($_.Exception.Message)"
     }
-    Set-Acl -LiteralPath $report -AclObject $acl
-    $script:CanWriteReport = $true
-    $script:Results.Add([pscustomobject]@{ Step="Create protected report directory: $report"; Status='Completed'; Error='' })
-    Write-Host "[Completed] Create protected report directory: $report"
-} catch {
-    $script:CanWriteReport = $false
-    $script:Results.Add([pscustomobject]@{ Step="Create protected report directory: $report"; Status='Failed'; Error=$_.Exception.Message })
-    Write-Warning "Create protected report directory FAILED: $($_.Exception.Message)"
 }
-Invoke-Step 'Back up ALL discovered services BEFORE password or hardening changes (one approval runs all supported backups)' {
+$baselineStep = if ($auditOnly) { 'Save discovered service inventory' } else { 'Back up discovered services before password or hardening changes' }
+Invoke-Step $baselineStep {
     if ($null -eq $script:InitialServiceInventory) { throw 'Service discovery was skipped or failed. Rerun discovery before attempting service backups.' }
-    $options = @{ Inventory=$script:InitialServiceInventory; OutputDirectory=(Join-Path $report 'ServiceBaseline'); DiscoveryOnly=($Mode -eq 'Audit'); NoReport=(!$script:CanWriteReport) }
-    if ($SystemStateBackupTarget) { $options.SystemStateBackupTarget=$SystemStateBackupTarget }
+    $options = @{ Inventory=$script:InitialServiceInventory; OutputDirectory=(Join-Path $report 'ServiceBaseline'); DiscoveryOnly=$auditOnly; NoReport=(!$script:CanWriteReport) }
     $baselineResult = Invoke-InitialServiceBackups @options
     if ($baselineResult.FailedCount -gt 0) { throw 'Service discovery/backups have failures. Review ServiceBaseline/backup-status.csv before proceeding; some recovery gaps may remain.' }
 } | Out-Null
@@ -1482,11 +1593,10 @@ if ($script:CanWriteReport) {
     }
 }
 
-if ($Mode -ne 'Audit') {
+if (!$auditOnly) {
     Write-Host "`n1. Passwords and accounts" -ForegroundColor Cyan
     Invoke-Step 'Create backup administrator account AND automatically grant built-in Administrators membership: next prompts ask for its username and password' {
         $name = Read-Host 'Username for the NEW backup administrator account'
-        if (!$name -and $RecoveryAdminName) { $name = $RecoveryAdminName }
         if ($name -notmatch '^[a-zA-Z0-9._-]{1,20}$') { throw 'Enter a new simple username (1-20 letters, digits, dots, underscores or hyphens).' }
         if (Get-ADUser -Filter "SamAccountName -eq '$name'" -Server $adServer) { throw "Account $name already exists; no password or privileges were changed." }
         $secret = Read-NewPassword $name
@@ -1501,71 +1611,33 @@ if ($Mode -ne 'Audit') {
     Invoke-Step 'Review every AD user: password, groups, enabled/disabled and locked/unlock status (each change is separately confirmed)' {
         Invoke-AccountReview -Scope AD
     } | Out-Null
-    try {
+    Invoke-Step 'Disable the domain Guest account' {
         $guest = "$($domain.DomainSID.Value)-501"
         Disable-ADAccount -Identity $guest -Server $adServer
         if ((Get-ADUser -Identity $guest -Server $adServer).Enabled) { throw 'Guest is still enabled.' }
-        $script:Results.Add([pscustomobject]@{ Step='Disable the domain Guest account'; Status='Completed'; Error='' })
-        Write-Host '[Completed] Disable the domain Guest account'
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step='Disable the domain Guest account'; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "Disable the domain Guest account FAILED: $($_.Exception.Message)"
-    }
-    try {
-        $lsaKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
-        if (!(Test-Path -LiteralPath $lsaKey -ErrorAction Stop)) {
-            New-Item -Path $lsaKey -Force -ErrorAction Stop | Out-Null
-        }
-        New-ItemProperty -LiteralPath $lsaKey -Name 'RestrictAnonymous' -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-        if ((Get-ItemProperty -LiteralPath $lsaKey -Name 'RestrictAnonymous' -ErrorAction Stop).RestrictAnonymous -ne 1) {
-            throw 'Registry readback did not match.'
-        }
-        $script:Results.Add([pscustomobject]@{ Step='Restrict anonymous access (RestrictAnonymous = 1)'; Status='Completed'; Error='' })
-        Write-Host '[Completed] Restrict anonymous access (RestrictAnonymous = 1)'
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step='Restrict anonymous access (RestrictAnonymous = 1)'; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "Restrict anonymous access (RestrictAnonymous = 1) FAILED: $($_.Exception.Message)"
-    }
-    try {
-        Set-ADDefaultDomainPasswordPolicy -Identity $domain.DistinguishedName -MinPasswordLength 12 -ComplexityEnabled $true -Server $adServer
-        $script:Results.Add([pscustomobject]@{ Step='Set DOMAIN minimum password length to 12 characters and enable complexity'; Status='Completed'; Error='' })
-        Write-Host '[Completed] Set DOMAIN minimum password length to 12 characters and enable complexity'
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step='Set DOMAIN minimum password length to 12 characters and enable complexity'; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "Set DOMAIN minimum password length to 12 characters and enable complexity FAILED: $($_.Exception.Message)"
-    }
-    if ($null -ne $LockoutThreshold) {
-        Invoke-Step "Set DOMAIN lockout threshold to $LockoutThreshold (0 disables lockout; nonzero uses 30-minute lockout/window; coordinate scoring)" {
-            if ($LockoutThreshold -eq 0) {
-                Set-ADDefaultDomainPasswordPolicy -Identity $domain.DistinguishedName -LockoutThreshold 0 -Server $adServer
-            } else {
-                Set-ADDefaultDomainPasswordPolicy -Identity $domain.DistinguishedName -LockoutThreshold $LockoutThreshold `
-                    -LockoutDuration ([timespan]::FromMinutes(30)) -LockoutObservationWindow ([timespan]::FromMinutes(30)) -Server $adServer
-            }
-        } | Out-Null
-    } else {
-        Write-Host 'Existing domain lockout policy retained. Use -LockoutThreshold only after reviewing scoring dependencies; PasswordPolicy evidence shows the current default policy.'
-    }
-    Export-Evidence 'Accounts' { Get-ADUser -Filter * -Properties Enabled,LockedOut,MemberOf,PrimaryGroupID,LastLogonDate,Description,ServicePrincipalName,PasswordLastSet -Server $adServer }
+    } | Out-Null
+    Set-RegistryDword 'Restrict anonymous access' 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'RestrictAnonymous' 1
+    Invoke-Step 'Require at least 12 characters and complexity, and disable reversible encryption in the default DOMAIN password policy' {
+        $currentPolicy = Get-ADDefaultDomainPasswordPolicy -Server $adServer
+        Set-ADDefaultDomainPasswordPolicy -Identity $domain.DistinguishedName -MinPasswordLength ([Math]::Max(12, [int]$currentPolicy.MinPasswordLength)) `
+            -ComplexityEnabled $true -ReversibleEncryptionEnabled $false -Server $adServer
+    } | Out-Null
+    Write-Host 'The PasswordPolicy report shows the domain lockout settings.'
+    Export-Evidence 'Accounts' { Get-ADUser -Filter * -Properties Enabled,LockedOut,MemberOf,PrimaryGroupID,LastLogonDate,Description,ServicePrincipalName,PasswordLastSet,AllowReversiblePasswordEncryption -Server $adServer }
+    Export-Evidence 'ReversibleEncryptionAccounts' -Display { Get-ADUser -Filter 'AllowReversiblePasswordEncryption -eq $true' -Properties AllowReversiblePasswordEncryption -Server $adServer | Select-Object SamAccountName, Enabled, DistinguishedName, AllowReversiblePasswordEncryption }
     Export-Evidence 'Sessions' { Invoke-Native query.exe @('session') }
 
     Write-Host "`n2. Features and services" -ForegroundColor Cyan
-    try {
+    Invoke-Step 'Remove the current operator screensaver executable setting' {
         if (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -Name SCRNSAVE.EXE -ErrorAction SilentlyContinue) {
             Remove-ItemProperty 'HKCU:\Control Panel\Desktop' -Name SCRNSAVE.EXE
         }
-        $script:Results.Add([pscustomobject]@{ Step='Remove the current operator screensaver executable setting'; Status='Completed'; Error='' })
-        Write-Host '[Completed] Remove the current operator screensaver executable setting'
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step='Remove the current operator screensaver executable setting'; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "Remove the current operator screensaver executable setting FAILED: $($_.Exception.Message)"
-    }
+    } | Out-Null
     foreach ($stickyKeysTarget in @(
         @{ Name = 'current operator'; Path = 'HKCU:\Control Panel\Accessibility\StickyKeys' },
         @{ Name = 'sign-in screen (.DEFAULT)'; Path = 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Accessibility\StickyKeys' }
     )) {
-        $stepSticky = "Disable Sticky Keys and the five-Shift shortcut for $($stickyKeysTarget.Name) (saved setting; verify after next sign-in/restart)"
-        try {
+        Invoke-Step "Disable Sticky Keys and the five-Shift shortcut for $($stickyKeysTarget.Name) (saved setting; verify after next sign-in/restart)" -CompletionStatus PendingRestart {
             $key = $stickyKeysTarget.Path
             $exists = Test-Path -LiteralPath $key
             $previous = if ($exists) { (Get-ItemProperty -LiteralPath $key).Flags } else { $null }
@@ -1581,12 +1653,7 @@ if ($Mode -ne 'Audit') {
             }
             Write-Host "Sticky Keys Flags: '$previous' -> '$disabledFlags' at $key."
             Write-Host 'Saved for the next sign-in/restart; the active desktop may retain its cached setting. Verify five-Shift behavior afterward. Accessibility binaries and debugger redirects are not modified.'
-            $script:Results.Add([pscustomobject]@{ Step=$stepSticky; Status='Completed'; Error='' })
-            Write-Host "[Completed] $stepSticky"
-        } catch {
-            $script:Results.Add([pscustomobject]@{ Step=$stepSticky; Status='Failed'; Error=$_.Exception.Message })
-            Write-Warning "$stepSticky FAILED: $($_.Exception.Message)"
-        }
+        } | Out-Null
     }
     Invoke-Step 'Disable SMBv1 on the SMB server (native registry; restart required)' -CompletionStatus PendingRestart {
         Set-SmbRegistrySetting -Side Server -SettingName SMB1 -Value 0
@@ -1600,21 +1667,7 @@ if ($Mode -ne 'Audit') {
     Invoke-Step 'Restrict network-logon access to Service Control Manager (PsExec-style service creation; also blocks legitimate remote service management; requires protected backup directory)' {
         Protect-ScManagerNetworkAccess
     } | Out-Null
-    try {
-        $llmnrKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'
-        if (!(Test-Path -LiteralPath $llmnrKey -ErrorAction Stop)) {
-            New-Item -Path $llmnrKey -Force -ErrorAction Stop | Out-Null
-        }
-        New-ItemProperty -LiteralPath $llmnrKey -Name 'EnableMulticast' -Value 0 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-        if ((Get-ItemProperty -LiteralPath $llmnrKey -Name 'EnableMulticast' -ErrorAction Stop).EnableMulticast -ne 0) {
-            throw 'Registry readback did not match.'
-        }
-        $script:Results.Add([pscustomobject]@{ Step='Disable LLMNR (EnableMulticast = 0)'; Status='Completed'; Error='' })
-        Write-Host '[Completed] Disable LLMNR (EnableMulticast = 0)'
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step='Disable LLMNR (EnableMulticast = 0)'; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "Disable LLMNR (EnableMulticast = 0) FAILED: $($_.Exception.Message)"
-    }
+    Set-RegistryDword 'Disable LLMNR' 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' 'EnableMulticast' 0
     $script:NetBiosAdapters = @()
     $stepNetBios = 'Discover IP-enabled adapters before changing NetBIOS (CIM failure skips NetBIOS changes)'
     try {
@@ -1629,67 +1682,28 @@ if ($Mode -ne 'Audit') {
         Write-Warning 'Adapter discovery was skipped or failed. NetBIOS settings were not changed; review CIM/WMI health before retrying.'
     }
     foreach ($nic in $script:NetBiosAdapters) {
-        $stepNic = "Disable NetBIOS over TCP/IP on adapter: $($nic.Description)"
-        try {
+        Invoke-Step "Disable NetBIOS over TCP/IP on adapter: $($nic.Description) (verify dependent clients)" {
             $outcome = Invoke-CimMethod -InputObject $nic -MethodName SetTcpipNetbios -Arguments @{TcpipNetbiosOptions=[uint32]2} -ErrorAction Stop
             if ($outcome.ReturnValue -notin 0,1) { throw "NetBIOS change failed: $($outcome.ReturnValue)" }
             if ($outcome.ReturnValue -eq 1) { Write-Warning 'NetBIOS change needs a restart.' }
-            $script:Results.Add([pscustomobject]@{ Step=$stepNic; Status='Completed'; Error='' })
-            Write-Host "[Completed] $stepNic"
-        } catch {
-            $script:Results.Add([pscustomobject]@{ Step=$stepNic; Status='Failed'; Error=$_.Exception.Message })
-            Write-Warning "$stepNic FAILED: $($_.Exception.Message)"
-        }
+        } | Out-Null
     }
     foreach ($tunnel in 'teredo','6to4','isatap') {
-        $stepTunnel = "Disable IPv6 $tunnel tunnel"
-        try {
+        Invoke-Step "Disable IPv6 $tunnel tunnel" {
             $arguments = if ($tunnel -eq 'teredo') { @('interface','teredo','set','state','disabled') }
                 else { @('interface','ipv6',$tunnel,'set','state','state=disabled') }
             Invoke-Native netsh.exe $arguments
-            $script:Results.Add([pscustomobject]@{ Step=$stepTunnel; Status='Completed'; Error='' })
-            Write-Host "[Completed] $stepTunnel"
-        } catch {
-            $script:Results.Add([pscustomobject]@{ Step=$stepTunnel; Status='Failed'; Error=$_.Exception.Message })
-            Write-Warning "$stepTunnel FAILED: $($_.Exception.Message)"
-        }
+        } | Out-Null
     }
-    $stepIpv6Reg = 'Keep native IPv6 enabled and undo any previous DisabledComponents setting (restart required if previously disabled) (DisabledComponents = 0)'
-    try {
-        $tcpip6Key = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters'
-        if (!(Test-Path -LiteralPath $tcpip6Key -ErrorAction Stop)) {
-            New-Item -Path $tcpip6Key -Force -ErrorAction Stop | Out-Null
-        }
-        New-ItemProperty -LiteralPath $tcpip6Key -Name 'DisabledComponents' -Value 0 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-        if ((Get-ItemProperty -LiteralPath $tcpip6Key -Name 'DisabledComponents' -ErrorAction Stop).DisabledComponents -ne 0) {
-            throw 'Registry readback did not match.'
-        }
-        $script:Results.Add([pscustomobject]@{ Step=$stepIpv6Reg; Status='PendingRestart'; Error='' })
-        Write-Host "[PendingRestart] $stepIpv6Reg"
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step=$stepIpv6Reg; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "$stepIpv6Reg FAILED: $($_.Exception.Message)"
+    Set-RegistryDword 'Keep native IPv6 enabled (restart required if previously disabled)' 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' 'DisabledComponents' 0 -CompletionStatus PendingRestart
+    $serviceChecks = [ordered]@{
+        Spooler = 'review printing and AD print pruning'
+        RemoteRegistry = 'review monitoring, backup and management dependencies'
     }
-    foreach ($serviceName in 'Spooler','RemoteRegistry') {
-        $stepStop = "Stop service $serviceName"
-        try {
-            Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
-            if ((Get-Service $serviceName -ErrorAction SilentlyContinue).Status -eq 'Running') { throw 'Service did not stop.' }
-            $script:Results.Add([pscustomobject]@{ Step=$stepStop; Status='Completed'; Error='' })
-            Write-Host "[Completed] $stepStop"
-        } catch {
-            $script:Results.Add([pscustomobject]@{ Step=$stepStop; Status='Failed'; Error=$_.Exception.Message })
-            Write-Warning "$stepStop FAILED: $($_.Exception.Message)"
-        }
-        $stepDisable = "Disable service $serviceName startup"
-        try {
-            Set-Service -Name $serviceName -StartupType Disabled -ErrorAction Stop
-            $script:Results.Add([pscustomobject]@{ Step=$stepDisable; Status='Completed'; Error='' })
-            Write-Host "[Completed] $stepDisable"
-        } catch {
-            $script:Results.Add([pscustomobject]@{ Step=$stepDisable; Status='Failed'; Error=$_.Exception.Message })
-            Write-Warning "$stepDisable FAILED: $($_.Exception.Message)"
-        }
+    foreach ($serviceName in $serviceChecks.Keys) {
+        Invoke-Step "Stop and disable $serviceName ($($serviceChecks[$serviceName]))" {
+            Disable-ReviewedDcService $serviceName
+        } | Out-Null
     }
     Invoke-Step 'Set WinRM startup to Automatic and start it (AD WinRM is scored; listeners/authentication are verified separately)' {
         Set-Service -Name WinRM -StartupType Automatic
@@ -1698,26 +1712,44 @@ if ($Mode -ne 'Audit') {
     } | Out-Null
 
     Write-Host "`n3. Firewall and connections" -ForegroundColor Cyan
+    if (!$script:Preview) {
+        Write-Host "Default scored ports: TCP $($scoredTcpPorts -join ', '), UDP $($scoredUdpPorts -join ', '). Compare with the scoring portal."
+        do {
+            $inputPorts = Read-Host 'Additional scored ports, e.g. TCP/443,UDP/161 (Enter to use defaults)'
+            if ($null -eq $inputPorts) { throw 'Interactive input is unavailable; firewall changes were not started.' }
+            $extraPorts = @($inputPorts.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            $invalidPorts = @($extraPorts | Where-Object {
+                $_ -notmatch '^(TCP|UDP)/([0-9]{1,5})$' -or [int]$Matches[2] -lt 1 -or [int]$Matches[2] -gt 65535
+            })
+            if ($invalidPorts.Count) { Write-Warning 'Use TCP/port or UDP/port for each entry, with ports from 1 to 65535.' }
+        } while ($invalidPorts.Count)
+        foreach ($entry in $extraPorts) {
+            $protocol, $port = $entry.Split('/')
+            if ($protocol -eq 'TCP') { $scoredTcpPorts += [int]$port }
+            else { $scoredUdpPorts += [int]$port }
+        }
+        $scoredTcpPorts = @($scoredTcpPorts | Sort-Object -Unique)
+        $scoredUdpPorts = @($scoredUdpPorts | Sort-Object -Unique)
+    }
     Write-Host 'Firewall backend: netsh rule writes and native API verification; no firewall CIM calls or COM rule setters.'
     $script:FirewallServicesReady = Invoke-Step 'Start BFE and Windows Defender Firewall services (existing firewall policy takes effect)' {
         Start-FirewallServices
     }
-    $tcpReady = Set-AllowRule 'Domain-TCP' TCP @('53','88','135','389','445','464','636','3268','3269','49152-65535') $DomainClientAddress
-    $udpReady = Set-AllowRule 'Domain-UDP' UDP @('53','88','123','389','464') $DomainClientAddress
+    $tcpReady = Set-AllowRule 'Domain-TCP' TCP @('53','88','135','389','445','464','636','3268','3269','49152-65535') @('Any')
+    $udpReady = Set-AllowRule 'Domain-UDP' UDP @('53','88','123','389','464') @('Any')
     $scoredRulesReady = $true
-    foreach ($port in $ScoredTcpPort) {
+    foreach ($port in $scoredTcpPorts) {
         if (!(Set-AllowRule "Scored-TCP-$port" TCP @("$port") @('Any'))) { $scoredRulesReady = $false }
     }
-    foreach ($port in $ScoredUdpPort) {
+    foreach ($port in $scoredUdpPorts) {
         if (!(Set-AllowRule "Scored-UDP-$port" UDP @("$port") @('Any'))) { $scoredRulesReady = $false }
     }
     $icmpReady = Invoke-Step 'Allow inbound ICMPv4 echo requests for reachability/scoring checks' {
         Set-NativeFirewallAllowRule -RuleName CCDC-AD-ICMP -Protocol ICMPv4 -Address @('Any')
     }
-    # RDP (3389) is confirmed not scored on the DC; block it explicitly rather than relying solely on the default-deny policy.
+    # These service ports were not scored on the Invitational DC. Confirm dependencies for the current image.
     Set-BlockRule 'RDP' TCP @('3389') | Out-Null
 
-    # Zero-risk explicit blocks: not scored on DC, no AD service dependency on any of these inbound to the DC.
     Set-BlockRule 'SSH'             TCP @('22')       | Out-Null  # Scored on Splunk/Webmail hosts only
     Set-BlockRule 'Telnet'          TCP @('23')       | Out-Null  # Never needed
     Set-BlockRule 'FTP'             TCP @('20','21')  | Out-Null  # No FTP on DC
@@ -1726,83 +1758,55 @@ if ($Mode -ne 'Audit') {
 
     # Conditional block: SMTP (25)
     # Query runs BEFORE the approval prompt so you can read the output and decide.
-    Write-Host "`n[Pre-check] SMTP (25) inbound block - querying DC count and replication site links..." -ForegroundColor Cyan
-    $script:SmtpAllDCs   = @(Get-ADDomainController -Filter * -Server $adServer -ErrorAction Stop)
-    $script:SmtpLinks    = @()
+    Write-Host "`n[Pre-check] SMTP (25) inbound block - querying replication site links..." -ForegroundColor Cyan
+    $smtpLinks = @()
+    $smtpCheckComplete = $false
     try {
-        $script:SmtpLinks = @(Get-ADReplicationSiteLink -Filter * -Server $adServer -ErrorAction Stop |
-            Where-Object { [string]$_.ReplicationMethod -eq 'SMTP' })
+        $smtpLinks = @(Get-ADReplicationSiteLink -Filter * -Server $adServer -ErrorAction Stop |
+            Where-Object { $_.DistinguishedName -like '*,CN=SMTP,CN=Inter-Site Transports,CN=Sites,*' })
+        $smtpCheckComplete = $true
     } catch { Write-Warning "Could not query AD replication site links: $($_.Exception.Message)" }
-    $script:SmtpAllDCs | Select-Object HostName,Site,IsReadOnly | Format-Table -AutoSize | Out-Host
-    if ($script:SmtpLinks.Count) {
-        Write-Warning "SMTP site links found: $($script:SmtpLinks.Name -join ', '). Blocking port 25 WILL break inter-site AD replication. Type n to skip."
-    } else {
-        Write-Host "No SMTP site links found. Replication is RPC-only - safe to block port 25. Press Enter to apply." -ForegroundColor Green
-    }
+    if ($smtpLinks.Count) { Write-Warning "SMTP site links found: $($smtpLinks.Name -join ', ')." }
     Invoke-Step 'Block SMTP (25) inbound (review pre-check output above before approving)' {
-        if ($script:SmtpLinks.Count) {
-            throw "SMTP-based site links exist ($($script:SmtpLinks.Name -join ', ')). Block was not applied."
+        if (!$smtpCheckComplete -or $smtpLinks.Count) {
+            throw [System.OperationCanceledException]::new('Replication site-link discovery failed or found SMTP links.')
         }
         Set-NativeFirewallBlockRule -RuleName 'CCDC-AD-Block-SMTP' -Protocol TCP -Port @('25')
     } | Out-Null
 
     # Conditional block: HTTP/HTTPS (80/443)
     # Query runs BEFORE the approval prompt so you can read the output and decide.
-    Write-Host "`n[Pre-check] HTTP/HTTPS (80/443) inbound block - querying AD CS and IIS service state..." -ForegroundColor Cyan
-    $script:HttpCertSvc = Get-Service -Name CertSvc -ErrorAction SilentlyContinue
-    $script:HttpW3Svc   = Get-Service -Name W3SVC   -ErrorAction SilentlyContinue
-    Write-Host "CertSvc (AD CS): $(if ($script:HttpCertSvc) { $script:HttpCertSvc.Status } else { 'Not installed' })"
-    Write-Host "W3SVC   (IIS)  : $(if ($script:HttpW3Svc)   { $script:HttpW3Svc.Status   } else { 'Not installed' })"
-    $script:HttpWebEnrollRisk = ($script:HttpCertSvc -and $script:HttpCertSvc.Status -eq 'Running' -and
-                                  $script:HttpW3Svc   -and $script:HttpW3Svc.Status   -eq 'Running')
-    if ($script:HttpWebEnrollRisk) {
-        Write-Warning "Both AD CS and IIS are running. Web Enrollment is likely active on 80/443. Blocking WILL break certificate services. Type n to skip."
-    } elseif ($script:HttpCertSvc -and $script:HttpCertSvc.Status -eq 'Running') {
-        Write-Warning "AD CS is running but IIS is absent/stopped. Web Enrollment is likely inactive, but verify before approving."
-    } else {
-        Write-Host "Neither AD CS Web Enrollment nor IIS detected as active - safe to block. Press Enter to apply." -ForegroundColor Green
+    Write-Host "`n[Pre-check] HTTP/HTTPS (80/443) inbound block - querying AD CS and IIS services..." -ForegroundColor Cyan
+    $webServicesFound = @()
+    $webCheckComplete = $false
+    try {
+        $webServicesFound = @(Get-Service | Where-Object Name -in 'CertSvc','W3SVC')
+        $webCheckComplete = $true
+        $webServicesFound | Select-Object Name,Status | Format-Table | Out-Host
+    } catch { Write-Warning "Could not query installed web and certificate services: $($_.Exception.Message)" }
+    $webPorts = [ordered]@{ HTTP = '80'; HTTPS = '443' }
+    foreach ($webService in $webPorts.Keys) {
+        $port = $webPorts[$webService]
+        Invoke-Step "Block $webService ($port) inbound (review web, certificate enrollment, and CRL dependencies)" {
+            if (!$webCheckComplete -or $webServicesFound.Count) {
+                throw [System.OperationCanceledException]::new('Service discovery failed or found IIS or AD CS; review service and certificate dependencies before blocking web ports.')
+            }
+            Set-NativeFirewallBlockRule -RuleName "CCDC-AD-Block-$webService" -Protocol TCP -Port @($port)
+        } | Out-Null
     }
-    Invoke-Step 'Block HTTP/HTTPS (80/443) inbound (review pre-check output above before approving)' {
-        if ($script:HttpWebEnrollRisk) {
-            throw 'AD CS and IIS are both running. Web Enrollment may be active; block was not applied.'
-        }
-        Set-NativeFirewallBlockRule -RuleName 'CCDC-AD-Block-HTTP'  -Protocol TCP -Port @('80')
-        Set-NativeFirewallBlockRule -RuleName 'CCDC-AD-Block-HTTPS' -Protocol TCP -Port @('443')
-    } | Out-Null
 
-    $stepFwEnable = 'Enable Windows Firewall on all profiles after preparing AD allow rules'
-    try {
-        if (!$tcpReady -or !$udpReady -or !$scoredRulesReady -or !$icmpReady) {
-            throw 'Required AD, scoring, or ICMP allow rules were skipped or failed. Firewall activation was not changed; review existing rules manually.'
-        }
+    $requiredAllowsReady = $tcpReady -and $udpReady -and $scoredRulesReady -and $icmpReady
+    Invoke-Step 'Enable Windows Firewall on all profiles after preparing AD and scoring allow rules' {
+        if (!$requiredAllowsReady) { throw 'Required AD, scoring, or ICMP allow rules were skipped or failed.' }
         Set-NativeFirewallProfiles -Setting Enabled
-        $script:Results.Add([pscustomobject]@{ Step=$stepFwEnable; Status='Completed'; Error='' })
-        Write-Host "[Completed] $stepFwEnable"
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step=$stepFwEnable; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "$stepFwEnable FAILED: $($_.Exception.Message)"
-    }
-    $stepFwDefault = 'Block unmatched inbound traffic and allow outbound traffic'
-    try {
-        if (!$tcpReady -or !$udpReady -or !$scoredRulesReady -or !$icmpReady) {
-            throw 'Required AD, scoring, or ICMP allow rules were skipped or failed. Default policy was not changed; review existing rules manually.'
-        }
+    } | Out-Null
+    Invoke-Step 'Block unmatched inbound traffic and allow outbound traffic' {
+        if (!$requiredAllowsReady) { throw 'Required AD, scoring, or ICMP allow rules were skipped or failed.' }
         Set-NativeFirewallProfiles -Setting DefaultPolicy
-        $script:Results.Add([pscustomobject]@{ Step=$stepFwDefault; Status='Completed'; Error='' })
-        Write-Host "[Completed] $stepFwDefault"
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step=$stepFwDefault; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "$stepFwDefault FAILED: $($_.Exception.Message)"
-    }
-    $stepFwLogging = 'Enable firewall allowed/blocked traffic logging (32 MB per profile)'
-    try {
+    } | Out-Null
+    Invoke-Step 'Enable firewall allowed/blocked traffic logging (32 MB per profile)' {
         Set-NativeFirewallProfiles -Setting Logging
-        $script:Results.Add([pscustomobject]@{ Step=$stepFwLogging; Status='Completed'; Error='' })
-        Write-Host "[Completed] $stepFwLogging"
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step=$stepFwLogging; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "$stepFwLogging FAILED: $($_.Exception.Message)"
-    }
+    } | Out-Null
     Export-Evidence 'Connections' {
         try {
             $dnsPid = (Get-Process dns -ErrorAction SilentlyContinue).Id
@@ -1817,54 +1821,69 @@ if ($Mode -ne 'Audit') {
     }
 
     Write-Host "`n4. Audit and logging" -ForegroundColor Cyan
-    Set-RegistryDwordDirect 'Use advanced audit subcategories instead of legacy audit policy' 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'SCENoApplyLegacyAuditPolicy' 1
-    $stepAuditpol = 'Enable success/failure auditing for all categories'
-    try {
-        Invoke-Native auditpol.exe @('/set','/category:*','/success:enable','/failure:enable')
-        $script:Results.Add([pscustomobject]@{ Step=$stepAuditpol; Status='Completed'; Error='' })
-        Write-Host "[Completed] $stepAuditpol"
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step=$stepAuditpol; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "$stepAuditpol FAILED: $($_.Exception.Message)"
-    }
-    Set-RegistryDwordDirect 'Enable PowerShell script block logging' 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' 'EnableScriptBlockLogging' 1
-    $stepModLog = 'Enable PowerShell module logging for all modules'
-    try {
+    Set-RegistryDword 'Use advanced audit subcategories instead of legacy audit policy' 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'SCENoApplyLegacyAuditPolicy' 1
+    Invoke-Step 'Enable targeted auditing for Kerberos, logons, account changes, processes, and directory activity' {
+        Enable-DcSecurityAuditing
+    } | Out-Null
+    Set-RegistryDword 'Enable PowerShell script block logging' 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' 'EnableScriptBlockLogging' 1
+    Invoke-Step 'Enable PowerShell module logging for all modules (review log volume and access)' {
         $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging'
-        New-Item -Path "$key\ModuleNames" -Force | Out-Null
+        if (!(Test-Path -LiteralPath "$key\ModuleNames")) { New-Item -Path "$key\ModuleNames" -Force | Out-Null }
         New-ItemProperty -Path $key -Name EnableModuleLogging -Value 1 -PropertyType DWord -Force | Out-Null
         New-ItemProperty -Path "$key\ModuleNames" -Name '*' -Value '*' -PropertyType String -Force | Out-Null
-        $script:Results.Add([pscustomobject]@{ Step=$stepModLog; Status='Completed'; Error='' })
-        Write-Host "[Completed] $stepModLog"
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step=$stepModLog; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "$stepModLog FAILED: $($_.Exception.Message)"
-    }
-    $stepTranscript = 'Enable PowerShell transcription to the protected report directory'
-    try {
-        if (!$script:CanWriteReport) { throw 'Protected report directory was skipped or failed; transcription was not enabled.' }
-        $transcripts = Join-Path $report 'Transcripts'
-        New-Item -ItemType Directory -Path $transcripts -Force | Out-Null
+    } | Out-Null
+    Invoke-Step 'Enable PowerShell transcription (confirm required WinRM identities can write)' {
+        $transcriptDirectory = Read-Host 'Existing transcript directory (Enter skips)'
+        if ([string]::IsNullOrWhiteSpace($transcriptDirectory)) {
+            throw [System.OperationCanceledException]::new('No transcript directory supplied.')
+        }
+        $transcripts = Get-Item -LiteralPath $transcriptDirectory
+        if (!$transcripts.PSIsContainer -or $transcripts.PSProvider.Name -ne 'FileSystem') {
+            throw 'The transcript destination must be an existing filesystem directory.'
+        }
         $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription'
-        New-Item -Path $key -Force | Out-Null
+        if (!(Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+        New-ItemProperty -Path $key -Name OutputDirectory -Value $transcripts.FullName -PropertyType String -Force | Out-Null
         New-ItemProperty -Path $key -Name EnableTranscripting -Value 1 -PropertyType DWord -Force | Out-Null
-        New-ItemProperty -Path $key -Name OutputDirectory -Value $transcripts -PropertyType String -Force | Out-Null
-        $script:Results.Add([pscustomobject]@{ Step=$stepTranscript; Status='Completed'; Error='' })
-        Write-Host "[Completed] $stepTranscript"
-    } catch {
-        $script:Results.Add([pscustomobject]@{ Step=$stepTranscript; Status='Failed'; Error=$_.Exception.Message })
-        Write-Warning "$stepTranscript FAILED: $($_.Exception.Message)"
-    }
-    Set-RegistryDwordDirect 'Include command lines in process creation events' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' 'ProcessCreationIncludeCmdLine_Enabled' 1
-    Set-RegistryDwordDirect 'Enable UAC (may require a later reboot)' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA' 1
-    Set-RegistryDwordDirect 'Require administrator consent on the secure desktop' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'ConsentPromptBehaviorAdmin' 2
+    } | Out-Null
+    Set-RegistryDword 'Include command lines in process creation events' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' 'ProcessCreationIncludeCmdLine_Enabled' 1
+    Set-RegistryDword 'Enable UAC (may require a later reboot)' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA' 1
+    Set-RegistryDword 'Require administrator consent on the secure desktop' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'ConsentPromptBehaviorAdmin' 2
     Write-Host 'Defender installation, real-time protection enabling and signature updates run separately: .\DC.ps1 -Defender. This walkthrough only checks installation.'
     Write-Host "`n5. AD hardening and triage" -ForegroundColor Cyan
     Set-RegistryDword 'Require NTLMv2 and refuse LM/NTLMv1' 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'LmCompatibilityLevel' 5
     Set-RegistryDword 'Disable WDigest plaintext credential caching (verify after new logons/restart; no automatic restart)' 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest' 'UseLogonCredential' 0
     Invoke-Step 'Enable Defender LSASS credential-stealing ASR rule in Block mode (can affect software accessing LSASS)' {
-        Enable-LsassAsrRule
+        Set-DcAsrRule '9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2' Block
     } | Out-Null
+    $asrRules = [ordered]@{
+        'vulnerable signed driver' = '56a863a9-875e-4185-98a7-b882c64b5ce5'
+        'WMI subscription persistence (review Configuration Manager and monitoring)' = 'e6db77e5-3df2-4cf1-b95a-636979351e5b'
+    }
+    foreach ($ruleName in $asrRules.Keys) {
+        Invoke-Step "Configure Defender ASR for $ruleName" {
+            do {
+                $ruleMode = Read-Host 'Press Enter for Audit or type Block to enforce'
+                if ($null -eq $ruleMode) { throw 'Interactive input is unavailable.' }
+                $ruleMode = $ruleMode.Trim()
+            } until ($ruleMode -in '', 'Audit', 'Block')
+            if (!$ruleMode) { $ruleMode = 'Audit' }
+            Set-DcAsrRule $asrRules[$ruleName] $ruleMode
+        } | Out-Null
+    }
+    $kerberosActions = [ordered]@{
+        PreAuth = 'Require Kerberos pre-authentication for a reviewed account'
+        Delegation = 'Remove unconstrained Kerberos delegation from a reviewed account'
+    }
+    foreach ($setting in $kerberosActions.Keys) {
+        Invoke-Step "$($kerberosActions[$setting]) (confirm service and scoring dependencies)" {
+            $accountName = Read-Host 'Exact AD sAMAccountName (Enter skips)'
+            if ([string]::IsNullOrWhiteSpace($accountName)) {
+                throw [System.OperationCanceledException]::new('No account supplied.')
+            }
+            Set-ReviewedKerberosFlag $accountName.Trim() $setting
+        } | Out-Null
+    }
     Invoke-Step 'Review LSA protection compatibility and reboot/UEFI recovery plan before enabling RunAsPPL manually' {
         Write-Host 'RunAsPPL=1 requires a restart and can persist via a UEFI variable; incompatible LSA plugins can fail to load. Review CodeIntegrity events and firmware recovery first. RunAsPPL=2 is not a documented Server 2022 substitute. No PPL setting is changed here.'
     } | Out-Null
@@ -1874,7 +1893,8 @@ if ($Mode -ne 'Audit') {
 }
 
 Export-Evidence 'ServiceControlManagerSecurity' { Get-ScManagerSddl }
-Export-Evidence 'Accounts' { Get-ADUser -Filter * -Properties Enabled,LockedOut,MemberOf,PrimaryGroupID,LastLogonDate,Description,ServicePrincipalName,PasswordLastSet -Server $adServer }
+Export-Evidence 'Accounts' { Get-ADUser -Filter * -Properties Enabled,LockedOut,MemberOf,PrimaryGroupID,LastLogonDate,Description,ServicePrincipalName,PasswordLastSet,AllowReversiblePasswordEncryption -Server $adServer }
+Export-Evidence 'ReversibleEncryptionAccounts' -Display { Get-ADUser -Filter 'AllowReversiblePasswordEncryption -eq $true' -Properties AllowReversiblePasswordEncryption -Server $adServer | Select-Object SamAccountName, Enabled, DistinguishedName, AllowReversiblePasswordEncryption }
 Export-Evidence 'PasswordPolicy' { Get-ADDefaultDomainPasswordPolicy -Server $adServer }
 Export-Evidence 'Services-After' { Get-CimInstance Win32_Service -ErrorAction Stop | Select-Object Name,State,StartMode,StartName,PathName }
 Export-Evidence 'ListeningPorts' {
@@ -1905,6 +1925,7 @@ Export-Evidence 'AccessibilityBinaries' {
 Export-Evidence 'KerberoastableAccounts' {
     Get-ADUser -Filter { ServicePrincipalName -like '*' } -Properties ServicePrincipalName,PasswordLastSet -Server $adServer | Select-Object Name,ServicePrincipalName,PasswordLastSet
 }
+Export-Evidence 'KerberosConfiguration' { Get-KerberosConfiguration }
 Export-Evidence 'PrivilegedGroups' {
     foreach ($sid in "$($domain.DomainSID.Value)-512",'S-1-5-32-544') {
         Get-ADGroupMember -Identity $sid -Server $adServer | Select-Object @{Name='GroupSID';Expression={$sid}},Name,SamAccountName,ObjectClass
@@ -1913,18 +1934,43 @@ Export-Evidence 'PrivilegedGroups' {
     Get-ADGroupMember -Identity "$($forestRoot.DomainSID.Value)-519" -Server $domain.Forest
 }
 Export-Evidence 'ReplicationACL' {
+    $replicationRights = @(
+        [guid]'1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'
+        [guid]'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2'
+        [guid]'89e95b76-444d-4c62-991a-0facbeda640c'
+        [guid]::Empty
+    )
+    $ownerOrAcl = [System.DirectoryServices.ActiveDirectoryRights]'WriteOwner, WriteDacl'
     (Get-Acl "AD:\$($domain.DistinguishedName)").Access | Where-Object {
-        $_.ObjectType -in [guid]'1131f6ad-9c07-11d1-f79f-00c04fc2dcd2',[guid]'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2',
-            [guid]'89e95b76-444d-4c62-991a-0facbeda640c',[guid]::Empty -or "$($_.ActiveDirectoryRights)" -match 'GenericAll'
+        !($_.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -and
+            (($_.ActiveDirectoryRights -band $ownerOrAcl) -or
+             (($_.ActiveDirectoryRights -band [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight) -and
+              $_.ObjectType -in $replicationRights))
     }
 }
+Export-Evidence 'DomainControllers' {
+    Get-ADDomainController -Filter * -Server $adServer | Select-Object HostName,Site,IsReadOnly,ComputerObjectDN,NTDSSettingsObjectDN
+}
 Export-Evidence 'RecentEvents' {
-    foreach ($log in 'Security','System') {
-        $ids = if ($log -eq 'Security') { @(4624,4625,4648,4720,4728,4732,4740,4756,4767,4768,4769,4776,1102) } else { @(7045) }
+    $queries = @(
+        @{ LogName='Security'; Id=@(1102,4624,4625,4648,4672,4688,4719,4720,4728,4729,4732,4733,4740,4742,4756,4757,4767,4768,4769,4771,4776) }
+        @{ LogName='Security'; Id=@(4662,5136,5137,5139,5141) }
+        @{ LogName='System'; Id=@(7045) }
+        @{ LogName='Directory Service'; Id=@(2887,2888,2889) }
+        @{ LogName='Microsoft-Windows-WinRM/Operational'; Id=@(91,10120) }
+        @{ LogName='Microsoft-Windows-Windows Defender/Operational'; Id=@(1121,1122,5001,5007,5010,5012,5013) }
+    )
+    $startTime = (Get-Date).AddHours(-1)
+    foreach ($query in $queries) {
+        $query.StartTime = $startTime
         $eventErrors = @()
-        $events = @(Get-WinEvent -FilterHashtable @{LogName=$log;Id=$ids;StartTime=(Get-Date).AddHours(-1)} -MaxEvents 5000 -ErrorAction SilentlyContinue -ErrorVariable eventErrors)
-        foreach ($err in $eventErrors) { if ($err.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw $err } }
-        if ($events.Count -eq 5000) { Write-Warning "$log results reached the 5,000-event limit; older matching events may be omitted. Narrow the time range for further investigation." }
+        $events = @(Get-WinEvent -FilterHashtable $query -MaxEvents 5000 -ErrorAction SilentlyContinue -ErrorVariable eventErrors)
+        foreach ($err in $eventErrors) {
+            if ($err.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
+                Write-Warning "Event query for $($query.LogName) returned an error: $($err.Exception.Message)"
+            }
+        }
+        if ($events.Count -eq 5000) { Write-Warning "$($query.LogName) IDs $($query.Id -join ',') reached the 5,000-event limit; older matches may be omitted." }
         $events | Select-Object TimeCreated,Id,LogName,Message
     }
 }
@@ -1945,7 +1991,7 @@ Invoke-Step 'Check Defender installation (read-only; use -Defender to install if
     }
     Write-Host 'This checks installation only; it does not verify active real-time protection.'
 } | Out-Null
-if ($Mode -ne 'Audit') {
+if (!$auditOnly) {
     Invoke-Step 'Reset KRBTGT ONCE (asks for a password; checks replication and prevents a recent repeat reset)' {
         Write-Warning 'A single reset retains the previous KRBTGT key. It does not by itself evict attackers or complete recovery from stolen KRBTGT keys.'
         Invoke-KrbtgtRotation
